@@ -3,6 +3,7 @@
 import argparse
 from io import BytesIO
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import time
 from zipfile import ZipFile
 
@@ -359,6 +360,8 @@ def equivalent_parameters(raw):
 
 
 def read_cases(archive, size, *, dx=None, dy=None, progress=False, case_ids=None):
+    expected_grid = (size, size) if isinstance(size, (int, np.integer)) else tuple(size)
+    validate_surface_grid(expected_grid)
     files = (("equivalent_surface", "h_equivalent"),
              ("pressure_distribution", "P"),
              ("equivalent_elastic_displacement", "u_elastic_equivalent"),
@@ -382,9 +385,9 @@ def read_cases(archive, size, *, dx=None, dy=None, progress=False, case_ids=None
                     original_grid = field.shape
                 if field.shape != original_grid or not np.isfinite(field).all():
                     raise ValueError(f"Invalid grid or nonfinite values in {folder}/{file}.mat")
-                if field.shape != (size, size):
+                if field.shape != expected_grid:
                     raise ValueError(f"{folder}/{file}.mat 的原始网格为 {field.shape}，"
-                                     f"与 --size {size} 不一致，请使用原始网格尺寸。")
+                                     f"与请求网格 {expected_grid} 不一致，请使用原始网格尺寸。")
                 fields.append(field.astype(np.float32))
             grid = parameter["grid"]
             stored_spacing = (float(grid["dx"]), float(grid["dy"]))
@@ -700,7 +703,43 @@ def score(model, samples, device, **loss_options):
     return result
 
 
+def save_training_checkpoint(path, checkpoint):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            torch.save(checkpoint, stream)
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def train(args):
+    resume = None
+    adam_start = 0
+    if args.resume_from:
+        resume = torch.load(args.resume_from, map_location="cpu", weights_only=True)
+        if resume.get("optimizer") != "Adam" or resume.get("pressure_refinement", False):
+            raise ValueError("Adam continuation requires a joint-training Adam checkpoint.")
+        adam_start = resume["step"]
+        if adam_start >= args.epochs:
+            raise ValueError(f"Target Adam epoch must exceed the saved epoch {adam_start}.")
+        args.size = resume["size"]
+        args.warmup_epochs = resume["warmup_epochs"]
+        args.batch_size = resume.get("batch_size", args.batch_size)
+        j2 = resume["j2_options"]
+        args.j2_weight, args.j2_steps, args.j2_depth = j2["weight"], j2["steps"], j2["depth"]
+        args.j2_depth_points, args.j2_patch_size = j2["depth_points"], j2["patch_size"]
+        args.j2_sampling = j2.get("sampling", "fixed")
+    learning_rate = args.learning_rate
+    if learning_rate is None:
+        learning_rate = 1e-4 if args.init_cross_scale_from or resume is not None else 1e-3
+
     print(f"Reading training data from {args.archive} ...", flush=True)
     data_started = time.perf_counter()
     cases = list(read_cases(args.archive, args.size, dx=args.dx, dy=args.dy, progress=True))
@@ -716,6 +755,16 @@ def train(args):
     test = [cases[i] for i in indices[:held_out]]
     validation = [cases[i] for i in indices[held_out:2 * held_out]]
     training = [cases[i] for i in indices[2 * held_out:]]
+    if resume is not None:
+        if (tuple(resume["spacing"]) != spacing or resume["validation_ids"] != [c[0] for c in validation]
+                or resume["test_ids"] != [c[0] for c in test]
+                or resume.get("training_ids", [c[0] for c in training]) != [c[0] for c in training]):
+            raise ValueError("Adam continuation requires the original physical grid and data split.")
+        if "shuffle_state" in resume:
+            generator.bit_generator.state = resume["shuffle_state"]
+        else:
+            for _ in range(args.warmup_epochs + adam_start):
+                generator.permutation(len(training))
     scales = torch.stack([c[1].square().mean(dim=(1, 2)) for c in training]).mean(0).sqrt().clamp_min(1e-12)
     source = None
     if args.refine_pressure_from:
@@ -738,17 +787,20 @@ def train(args):
         raise ValueError("FB contact loss requires a pressure head that can output exact zeros; "
                          "use --pressure-head simplex or set --fb-weight 0.")
     local_architecture = checkpoint_local_architecture(source) if source else "hrnet"
-    model = TerminalModel(args.size, *spacing, scales, args.device,
-                          sparse_pressure=sparse_pressure,
-                          local_architecture=local_architecture,
-                          pressure_refinement=source is not None,
-                          operator=source.get("operator", "fourier") if source else args.operator,
-                          wavelet_tree=source.get("wavelet_tree", "single") if source else args.wavelet_tree,
-                          green_kernel=source.get("green_kernel", "matlab") if source else args.green_kernel,
-                          spatial_wavelet=source.get("spatial_wavelet", False) if source else args.wavelet_kernel == "spatial",
-                          split_heads=source.get("split_heads", False) if source else args.split_heads,
-                          cross_scale_wavelet=(source.get("cross_scale_wavelet", False)
-                                               if source else args.cross_scale_wavelet))
+    if resume is not None:
+        model = load_terminal_model(resume, args.device)
+    else:
+        model = TerminalModel(args.size, *spacing, scales, args.device,
+                              sparse_pressure=sparse_pressure,
+                              local_architecture=local_architecture,
+                              pressure_refinement=source is not None,
+                              operator=source.get("operator", "fourier") if source else args.operator,
+                              wavelet_tree=source.get("wavelet_tree", "single") if source else args.wavelet_tree,
+                              green_kernel=source.get("green_kernel", "matlab") if source else args.green_kernel,
+                              spatial_wavelet=source.get("spatial_wavelet", False) if source else args.wavelet_kernel == "spatial",
+                              split_heads=source.get("split_heads", False) if source else args.split_heads,
+                              cross_scale_wavelet=(source.get("cross_scale_wavelet", False)
+                                                   if source else args.cross_scale_wavelet))
     if initialization is not None:
         compatible = (initialization.get("operator", "fourier") == model.operator
                       and initialization.get("wavelet_tree", "single") == model.wavelet_tree
@@ -775,6 +827,8 @@ def train(args):
         model.refinement.requires_grad_(True)
     loss_options = dict(field_weights=tuple(args.data_weights), auxiliary_weight=args.auxiliary_weight,
                         fb_weight=args.fb_weight, isolation_weight=args.isolation_weight)
+    if resume is not None:
+        loss_options = resume["loss_options"]
 
     def data_objective(number, fields, parameters):
         predicted = model(fields[None, 0], parameters[None])
@@ -815,9 +869,9 @@ def train(args):
     j2_options = dict(weight=args.j2_weight, steps=args.j2_steps, depth=args.j2_depth,
                       depth_points=args.j2_depth_points, patch_size=args.j2_patch_size,
                       sampling=args.j2_sampling)
-    if args.warmup_epochs:
+    if args.warmup_epochs and resume is None:
         warmup_parameters = tuple(parameter for parameter in model.parameters() if parameter.requires_grad)
-        warmup_optimizer = torch.optim.Adam(warmup_parameters, lr=args.learning_rate)
+        warmup_optimizer = torch.optim.Adam(warmup_parameters, lr=learning_rate)
         warmup_best = float("inf")
 
         def validate_warmup(step):
@@ -861,7 +915,11 @@ def train(args):
               f"{warmup_checkpoint['step']}.", flush=True)
 
     j2_normalizer = 1.0
-    if branch is not None:
+    if resume is not None:
+        j2_normalizer = resume["j2_options"]["normalizer"]
+        if branch is not None:
+            branch.load_state_dict(resume["j2_branch"])
+    elif branch is not None:
         number, fields, parameters, _ = training[0]
         fields, parameters = fields.to(args.device), parameters.to(args.device)
         material = fields.new_tensor(materials[number])[None]
@@ -896,12 +954,29 @@ def train(args):
     trainable = tuple(parameter for parameter in model.parameters() if parameter.requires_grad)
     if branch is not None:
         trainable += tuple(branch.parameters())
-    optimizer = torch.optim.Adam(trainable, lr=args.learning_rate)
+    optimizer = torch.optim.Adam(trainable, lr=learning_rate)
     best = float("inf")
+    best_snapshot = None
+    latest_path = args.output.with_name(f"{args.output.stem}.latest{args.output.suffix}")
+    if resume is not None:
+        best_snapshot = resume.get("best_checkpoint", resume)
+        best = best_snapshot["validation_loss"]
+        save_training_checkpoint(args.output, best_snapshot)
+        if "adam_state" in resume:
+            optimizer.load_state_dict(resume["adam_state"])
+            if args.learning_rate is not None:
+                for group in optimizer.param_groups:
+                    group["lr"] = args.learning_rate
+            optimizer_status = "restored Adam state"
+        else:
+            optimizer_status = "initialized Adam with fresh moments"
+        print(f"Continuing after Adam epoch {adam_start}/{args.epochs}; {optimizer_status}. "
+              f"Learning rate: {optimizer.param_groups[0]['lr']:.8g}. "
+              f"Best validation loss carried forward: {best:.10g}.", flush=True)
     print(f"Loss weights: {loss_options}", flush=True)
 
     def validate(stage, step, total_steps, diagnostics=""):
-        nonlocal best
+        nonlocal best, best_snapshot
         model.eval()
         results = score(model, validation, args.device, **loss_options)
         validation_loss = float(np.mean([entry[1] for entry in results]))
@@ -913,26 +988,38 @@ def train(args):
             print(f"Last training sample base loss={last_terms['base']:.6g} "
                   f"weighted J2 loss={last_terms['j2_weighted']:.6g}", flush=True)
         selection_score = pressure_error if source is not None else validation_loss
-        if selection_score < best:
+        improved = selection_score < best
+        if stage != "Adam" and not improved:
+            return
+        checkpoint = dict(model=model.state_dict(), size=args.size, spacing=spacing,
+                          validation_ids=[c[0] for c in validation], test_ids=[c[0] for c in test],
+                          validation_loss=validation_loss, optimizer=stage, step=step,
+                          warmup_epochs=args.warmup_epochs, sparse_pressure=model.sparse_pressure,
+                          local_architecture=model.local_architecture,
+                          operator=model.operator, wavelet_tree=model.wavelet_tree,
+                          green_kernel=model.green_kernel, spatial_wavelet=model.spatial_wavelet,
+                          split_heads=model.split_heads, cross_scale_wavelet=model.cross_scale_wavelet,
+                          pressure_refinement=model.refinement is not None,
+                          loss_options=loss_options, j2_options=j2_options,
+                          j2_branch=None if branch is None else branch.state_dict())
+        if stage == "Adam":
+            checkpoint.update(adam_state=optimizer.state_dict(), shuffle_state=generator.bit_generator.state,
+                              batch_size=args.batch_size, training_ids=[c[0] for c in training])
+        if improved:
             best = selection_score
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(dict(model=model.state_dict(), size=args.size, spacing=spacing,
-                            validation_ids=[c[0] for c in validation], test_ids=[c[0] for c in test],
-                            validation_loss=validation_loss, optimizer=stage, step=step,
-                            warmup_epochs=args.warmup_epochs,
-                            sparse_pressure=model.sparse_pressure,
-                            local_architecture=model.local_architecture,
-                            operator=model.operator, wavelet_tree=model.wavelet_tree,
-                            green_kernel=model.green_kernel,
-                            spatial_wavelet=model.spatial_wavelet, split_heads=model.split_heads,
-                            cross_scale_wavelet=model.cross_scale_wavelet,
-                            pressure_refinement=model.refinement is not None,
-                            loss_options=loss_options, j2_options=j2_options,
-                            j2_branch=None if branch is None else branch.state_dict()), args.output)
+            save_training_checkpoint(args.output, checkpoint)
+            best_snapshot = None
+        if stage == "Adam":
+            if not improved:
+                if best_snapshot is None and args.output.is_file():
+                    best_snapshot = torch.load(args.output, map_location="cpu", weights_only=True)
+                if best_snapshot is not None:
+                    checkpoint["best_checkpoint"] = best_snapshot
+            save_training_checkpoint(latest_path, checkpoint)
 
     if source is not None or initialization is not None:
         validate("Baseline", 0, args.epochs)
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(adam_start + 1, args.epochs + 1):
         run_adam_epoch("Adam", epoch, args.epochs, objective, optimizer)
         validate("Adam", epoch, args.epochs)
     if not np.isfinite(best):
@@ -992,29 +1079,74 @@ def validate_surface_grid(grid):
 
 
 def use_coarse_to_fine(saved, grid, requested):
-    return all(n > saved["size"] for n in grid) if requested is None else requested
+    return tuple(grid) != (saved["size"], saved["size"]) if requested is None else requested
+
+
+def metadata_grid_geometry(metadata, grid):
+    """Read spacing and optional ordered x/y axes in mm from input metadata."""
+    validate_surface_grid(grid)
+    spacing = None
+    if "dx" in metadata or "dy" in metadata:
+        if "dx" not in metadata or "dy" not in metadata:
+            raise ValueError("网格元数据中的 dx 和 dy 必须同时提供。")
+        values = tuple(np.asarray(metadata[key]).squeeze() for key in ("dx", "dy"))
+        if any(value.ndim != 0 for value in values):
+            raise ValueError("网格元数据中的 dx、dy 必须为标量。")
+        spacing = tuple(float(value) for value in values)
+        if not np.isfinite(spacing).all() or min(spacing) <= 0:
+            raise ValueError("网格元数据中的 dx、dy 必须为有限正值。")
+
+    if "x" not in metadata and "y" not in metadata:
+        return spacing, None
+    if "x" not in metadata or "y" not in metadata:
+        raise ValueError("网格坐标 x 和 y 必须同时提供。")
+
+    inferred = []
+    axes = []
+    for key, length in (("x", grid[1]), ("y", grid[0])):
+        coords = np.asarray(metadata[key]).squeeze()
+        if not np.isfinite(coords).all() or np.iscomplexobj(coords):
+            raise ValueError(f"{key} 坐标必须为有限实数。")
+        precision = (np.finfo(coords.dtype).eps if np.issubdtype(coords.dtype, np.floating)
+                     else np.finfo(np.float64).eps)
+        tolerance = 2 * precision * np.max(np.abs(coords), initial=0)
+        if coords.shape == tuple(grid):
+            axis = coords[0, :] if key == "x" else coords[:, 0]
+            expected = axis[None, :] if key == "x" else axis[:, None]
+            if not np.allclose(coords, expected, rtol=0, atol=tolerance):
+                raise ValueError(f"{key} 坐标必须沿一个网格方向变化。")
+            coords = axis
+        if coords.shape != (length,) or length < 2:
+            raise ValueError(f"{key} 坐标必须包含 {length} 个采样位置。")
+        steps = np.diff(coords.astype(np.float64))
+        step = steps.mean()
+        if (not (np.all(steps > 0) or np.all(steps < 0))
+                or not np.allclose(steps, step, rtol=1e-5, atol=tolerance)):
+            raise ValueError(f"{key} 坐标必须为等间距网格。")
+        inferred.append(abs(float(step)))
+        axes.append(coords)
+    if spacing is not None and not np.allclose(spacing, inferred, rtol=1e-4, atol=0):
+        raise ValueError("文件中的 dx、dy 与 x、y 坐标间距不一致。")
+    return (spacing if spacing is not None else tuple(inferred)), tuple(axes)
+
+
+def metadata_grid_spacing(metadata, grid):
+    return metadata_grid_geometry(metadata, grid)[0]
 
 
 def prediction_spacing(saved, grid, spacing=None, *, coarse_to_fine=None):
-    """Resolve cell spacing for a uniform grid covering the checkpoint domain."""
+    """Use measured spacing, or assume the physical footprint recorded in the checkpoint."""
     original = (saved["size"], saved["size"])
     validate_surface_grid(grid)
     coarse_to_fine = use_coarse_to_fine(saved, grid, coarse_to_fine)
-    if coarse_to_fine and any(n < original_n for n, original_n in zip(grid, original)):
-        raise ValueError(f"粗到细预测要求输入网格各轴至少有 {saved['size']} 个采样点。")
-    if coarse_to_fine and spacing is not None:
+    if spacing is not None:
         if len(spacing) != 2 or not np.isfinite(spacing).all() or min(spacing) <= 0:
-            raise ValueError("细网格的 dx、dy 必须为有限正值。")
-        return tuple(spacing)
+            raise ValueError("输入网格的 dx、dy 必须为有限正值。")
     if not coarse_to_fine and tuple(grid) != original and saved.get("operator", "fourier") == "fourier":
         raise ValueError(f"原 FNO 权重要求网格尺寸为 {original}。")
     dx, dy = saved["spacing"]
     ny, nx = grid
-    expected = (dx * original[1] / nx, dy * original[0] / ny)
-    if spacing is not None and (len(spacing) != 2 or not np.isfinite(spacing).all()
-                                or not np.allclose(spacing, expected, rtol=1e-6, atol=0)):
-        raise ValueError(f"输入网格应覆盖训练时的物理区域，当前尺寸要求 dx、dy 为 {expected}。")
-    return expected if spacing is None else tuple(spacing)
+    return (dx * original[1] / nx, dy * original[0] / ny) if spacing is None else tuple(spacing)
 
 
 def load_terminal_model(saved, device, *, grid=None, spacing=None):
@@ -1035,54 +1167,120 @@ def load_terminal_model(saved, device, *, grid=None, spacing=None):
     return model.eval()
 
 
-@torch.inference_mode()
-def infer_terminal_fields(saved, shape, values, device, *, grid_spacing=None, coarse_to_fine=None):
-    coarse_to_fine = use_coarse_to_fine(saved, shape.shape, coarse_to_fine)
-    spacing = prediction_spacing(saved, shape.shape, grid_spacing, coarse_to_fine=coarse_to_fine)
-    surface = torch.as_tensor(shape, device=device)[None]
-    parameters = torch.as_tensor(values, device=device)[None]
-    if not coarse_to_fine:
-        model = load_terminal_model(saved, device, grid=shape.shape, spacing=spacing)
-        return model(surface, parameters)[0].cpu().numpy()
+def resize_grid(fields, grid):
+    # Keep the antialias footprint bounded on CUDA for very large reductions.
+    while any(old > 2 * new for old, new in zip(fields.shape[-2:], grid)):
+        intermediate = tuple(max(new, (old + 1) // 2) if new < old else old
+                             for old, new in zip(fields.shape[-2:], grid))
+        fields = F.interpolate(fields, size=intermediate, mode="bilinear",
+                               align_corners=False, antialias=True)
+    return F.interpolate(fields, size=grid, mode="bilinear", align_corners=False,
+                         antialias=any(new < old for new, old in zip(grid, fields.shape[-2:])))
 
-    # Reuse the checkpoint's normalized coordinate lattice for the global operator.
-    # Both image grids cover the physical footprint of the input surface.
-    model = load_terminal_model(saved, device)
-    size = saved["size"]
-    coarse = F.interpolate(surface[:, None], size=(size, size), mode="bilinear",
-                           align_corners=False, antialias=True)[:, 0]
-    global_features = model.operator_features(model.physical_features(coarse, parameters))
-    global_features = F.interpolate(global_features, size=shape.shape, mode="bilinear",
-                                    align_corners=False)
-    pressure_scores = torch.empty_like(surface)
-    plastic = torch.empty_like(surface)
-    ny, nx = shape.shape
-    tile_size, halo = 256, 48
+
+def tiled_scores(model, surface, parameters, global_features):
+    """Compute overlapping local windows and retain their halo-free cores."""
+    ny, nx = surface.shape[-2:]
+    # Even extents keep the HRNet stride-two lattice identical in every tile.
+    surface = F.pad(surface, (0, nx % 2, 0, ny % 2), mode="replicate")
+    padded_y, padded_x = surface.shape[-2:]
+    iy = (torch.arange(padded_y, device=surface.device, dtype=surface.dtype).clamp_max(ny - 1) + .5) * (2 / ny) - 1
+    ix = (torch.arange(padded_x, device=surface.device, dtype=surface.dtype).clamp_max(nx - 1) + .5) * (2 / nx) - 1
+    scores = surface.new_empty((surface.shape[0], 2, ny, nx))
+    tile_size, halo = 512, 48
     for y in range(0, ny, tile_size):
         y_end = min(y + tile_size, ny)
-        top, bottom = max(0, y - halo), min(ny, y_end + halo)
+        top, bottom = max(0, y - halo), min(padded_y, y_end + halo)
         for x in range(0, nx, tile_size):
             x_end = min(x + tile_size, nx)
-            left, right = max(0, x - halo), min(nx, x_end + halo)
-            region = (slice(None), slice(top, bottom), slice(left, right))
-            physical = model.physical_features(surface[region], parameters)
-            local_scores = model.output_scores(physical, global_features[:, :, top:bottom, left:right])
-            core = (slice(None), slice(y - top, y_end - top), slice(x - left, x_end - left))
-            pressure_scores[:, y:y_end, x:x_end] = local_scores[0][core]
-            plastic[:, y:y_end, x:x_end] = local_scores[1][core]
+            left, right = max(0, x - halo), min(padded_x, x_end + halo)
+            gy, gx = torch.meshgrid(iy[top:bottom], ix[left:right], indexing="ij")
+            sampling = torch.stack((gx, gy), dim=-1).unsqueeze(0).expand(surface.shape[0], -1, -1, -1)
+            context = F.grid_sample(global_features, sampling, padding_mode="border", align_corners=False)
+            physical = model.physical_features(surface[:, top:bottom, left:right], parameters)
+            local = torch.stack(model.output_scores(physical, context), dim=1)
+            scores[:, :, y:y_end, x:x_end] = local[:, :, y - top:y_end - top, x - left:x_end - left]
+    return scores
 
-    dx, dy = spacing
-    green = torch.as_tensor(displacement_kernel(shape.shape, dx, dy, convention=model.green_kernel),
-                            dtype=model.green.dtype, device=device)
-    return model.fields_from_scores(pressure_scores, plastic, parameters, dx * dy, green)[0].cpu().numpy()
+
+class TerminalPredictor:
+    """Reuse trained weights and the latest output-grid Green kernel across calls."""
+
+    def __init__(self, checkpoint, device):
+        self.saved = (checkpoint if isinstance(checkpoint, dict)
+                      else torch.load(checkpoint, map_location="cpu", weights_only=True))
+        self.device = torch.device(device)
+        self.native_grid = (self.saved["size"],) * 2
+        self.model = load_terminal_model(self.saved, self.device)
+        self._green = None
+        self._green_key = None
+
+    def _output_green(self, grid, spacing):
+        if grid == self.native_grid and spacing == tuple(self.saved["spacing"]):
+            return self.model.green
+        key = (grid, spacing)
+        if key != self._green_key:
+            self._green = torch.as_tensor(
+                displacement_kernel(grid, *spacing, convention=self.model.green_kernel),
+                dtype=self.model.green.dtype, device=self.device,
+            )
+            self._green_key = key
+        return self._green
+
+    @torch.inference_mode()
+    def predict_tensor(self, surface, parameters, *, grid_spacing=None, coarse_to_fine=None):
+        grid = tuple(surface.shape[-2:])
+        spacing = prediction_spacing(self.saved, grid, grid_spacing, coarse_to_fine=coarse_to_fine)
+        if grid == self.native_grid and spacing == tuple(self.saved["spacing"]):
+            return self.model(surface, parameters)
+        if grid != self.native_grid and not use_coarse_to_fine(self.saved, grid, coarse_to_fine):
+            model = load_terminal_model(self.saved, self.device, grid=grid, spacing=spacing)
+            return model(surface, parameters)
+
+        model = self.model
+        native_surface = (surface if grid == self.native_grid
+                          else resize_grid(surface[:, None], self.native_grid)[:, 0])
+        physical = model.physical_features(native_surface, parameters)
+        global_features = model.operator_features(physical)
+        native_scores = torch.stack(model.output_scores(physical, global_features), dim=1)
+        anchor_grid = tuple(min(n, size) for n, size in zip(grid, self.native_grid))
+        anchor = resize_grid(native_scores, anchor_grid) if anchor_grid != self.native_grid else native_scores
+        if grid == anchor_grid:
+            scores = anchor
+        else:
+            local = tiled_scores(model, surface, parameters, global_features)
+            # Retain fine-grid changes and anchor the large-scale scores to the training grid.
+            scores = local + resize_grid(anchor - resize_grid(local, anchor_grid), grid)
+
+        dx, dy = spacing
+        green = self._output_green(grid, spacing)
+        return model.fields_from_scores(*scores.unbind(dim=1), parameters, dx * dy, green)
+
+    def predict_normalized(self, shape, values, *, grid_spacing=None, coarse_to_fine=None):
+        shape = np.asarray(shape, dtype=np.float32)
+        if shape.ndim != 2 or not np.isfinite(shape).all():
+            raise ValueError("形貌必须是有限的二维数组。")
+        surface = torch.as_tensor(shape, device=self.device)[None]
+        parameters = torch.as_tensor(values, device=self.device)[None]
+        return self.predict_tensor(surface, parameters, grid_spacing=grid_spacing,
+                                   coarse_to_fine=coarse_to_fine)[0].cpu().numpy()
+
+    def predict(self, shape, raw_parameters, *, grid_spacing=None, coarse_to_fine=None):
+        output = self.predict_normalized(shape, equivalent_parameters(raw_parameters),
+                                         grid_spacing=grid_spacing, coarse_to_fine=coarse_to_fine)
+        return dict(zip(FIELDS, output))
+
+
+def infer_terminal_fields(saved, shape, values, device, *, grid_spacing=None, coarse_to_fine=None):
+    return TerminalPredictor(saved, device).predict_normalized(
+        shape, values, grid_spacing=grid_spacing, coarse_to_fine=coarse_to_fine,
+    )
 
 
 def predict_fields(checkpoint, shape, raw_parameters, device, *, grid_spacing=None, coarse_to_fine=None):
     saved = torch.load(checkpoint, map_location=device, weights_only=True)
     shape = np.asarray(shape, dtype=np.float32)
     values = equivalent_parameters(raw_parameters)
-    if grid_spacing is None:
-        raise ValueError("必须提供输入网格间距 grid_spacing=(dx, dy)。")
     if shape.ndim != 2 or not np.isfinite(shape).all():
         raise ValueError("形貌必须是有限的二维数组。")
     output = infer_terminal_fields(saved, shape, values, device, grid_spacing=grid_spacing,
@@ -1092,11 +1290,10 @@ def predict_fields(checkpoint, shape, raw_parameters, device, *, grid_spacing=No
 
 def predict(args):
     with np.load(args.input) as data:
-        if "dx" not in data or "dy" not in data:
-            raise ValueError("预测 NPZ 必须包含 dx、dy 网格间距。")
-        fields = predict_fields(args.checkpoint, data["h_equivalent"],
+        shape = data["h_equivalent"]
+        fields = predict_fields(args.checkpoint, shape,
                                 {key: float(data[key]) for key in RAW_INPUT_KEYS}, args.device,
-                                grid_spacing=(float(data["dx"]), float(data["dy"])),
+                                grid_spacing=metadata_grid_spacing(data, shape.shape),
                                 coarse_to_fine=args.coarse_to_fine)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.output, **fields)
@@ -1108,7 +1305,7 @@ def main():
     parser.add_argument("--size", type=int, default=512, help="Original data grid size; fields are never resampled.")
     parser.add_argument("--dx", type=float, default=DX, help="Training cell width in mm.")
     parser.add_argument("--dy", type=float, default=DY, help="Training cell height in mm.")
-    parser.add_argument("--warmup-epochs", type=int, default=100,
+    parser.add_argument("--warmup-epochs", type=int, default=200,
                         help="Data/contact-only pretraining epochs before the joint training stage; 0 disables it.")
     parser.add_argument("--epochs", type=int, default=500,
                         help="Joint/full-training epochs after warmup.")
@@ -1133,8 +1330,11 @@ def main():
                         help="Exchange adjacent levels in the spatial single-tree operator.")
     parser.add_argument("--init-cross-scale-from", type=Path,
                         help="Initialize new scale links from a compatible checkpoint with no scale links.")
+    parser.add_argument("--resume-from", type=Path,
+                        help="Continue from an Adam checkpoint through the target --epochs, skipping warmup.")
     parser.add_argument("--learning-rate", type=float,
-                        help="Adam learning rate. Defaults to 1e-4 for cross-scale initialization and 1e-3 otherwise.")
+                        help="Adam learning rate. Restored with Adam state, otherwise defaults to 1e-4 when "
+                             "continuing from weights or adding cross-scale fusion, and 1e-3 for fresh training.")
     parser.add_argument("--split-heads", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--isolation-weight", type=float, default=0.05,
                         help="Penalty for pressure spikes unsupported by the reference contact mask.")
@@ -1155,11 +1355,11 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--input", type=Path, help="Prediction NPZ with h_equivalent, F, E1, E2, n1, n2, Q1 and T1.")
     parser.add_argument("--coarse-to-fine", action=argparse.BooleanOptionalAction,
-                        help="Override automatic tiling when both input axes exceed the checkpoint grid.")
+                        help="Override automatic resampling when the input and checkpoint grids differ.")
     args = parser.parse_args()
-    if args.learning_rate is None:
-        args.learning_rate = 1e-4 if args.init_cross_scale_from else 1e-3
-    if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
+    if args.resume_from and (args.init_cross_scale_from or args.refine_pressure_from or args.input):
+        parser.error("--resume-from is for joint training and cannot be combined with initialization or prediction.")
+    if args.learning_rate is not None and (not np.isfinite(args.learning_rate) or args.learning_rate <= 0):
         parser.error("--learning-rate must be finite and positive.")
     supported_fusion = (args.operator != "fourier" and args.wavelet_tree == "single"
                         and args.wavelet_kernel == "spatial")
@@ -1220,11 +1420,15 @@ def main():
             filename = f"{Path(filename).stem}_cross_scale.pt"
         if not args.refine_pressure_from and args.green_kernel == "mirror":
             filename = f"{Path(filename).stem}_mirror.pt"
+        if args.resume_from and args.output is None:
+            args.output = args.resume_from.with_name(f"{args.resume_from.stem.removesuffix('.latest')}_resumed.pt")
         args.output = args.output or ROOT / "runs" / "terminal" / filename
         if args.refine_pressure_from and args.output.resolve() == args.refine_pressure_from.resolve():
             parser.error("Pressure refinement output must differ from the source checkpoint.")
         if args.init_cross_scale_from and args.output.resolve() == args.init_cross_scale_from.resolve():
             parser.error("Cross-scale output must differ from the initialization checkpoint.")
+        if args.resume_from and args.output.resolve() == args.resume_from.resolve():
+            parser.error("Continued training must save the best checkpoint to a separate path.")
         train(args)
 
 

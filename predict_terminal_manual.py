@@ -10,7 +10,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 import torch
-from predict_terminal import OUTPUT, predict_surface, read_surface
+from predict_terminal import (OUTPUT, predict_surface, read_grid_geometry, read_surface,
+                              read_surface_geometry, resolve_grid_spacing)
 from predict_terminal import predict_fields as predict_fields
 from train_terminal import prediction_spacing
 
@@ -30,6 +31,8 @@ MODEL_PATH = "runs/terminal/operator.pt"
 RESULT_PATH = OUTPUT.with_suffix(".png")
 COARSE_TO_FINE = None  # Auto-select from the input grid. True/False overrides it.
 GRID_SPACING = None  # (dx, dy) in mm, e.g. (0.001, 0.001) for a measured fine grid.
+GRID_1_PATH, GRID_2_PATH = None, None  # Defaults to grid.mat next to each surface.
+REQUIRE_COORDINATE_ALIGNMENT = False
 
 # 可选。默认不加载 MATLAB 参考解；需要对比时再输入对应工况目录。
 MATLAB_REFERENCE_DIR = ""
@@ -40,6 +43,60 @@ PLOT_FIELDS = (
     ("plastic", "Plastic displacement", "µm", 1000,
      "equivalent_plastic_displacement.mat", "u_plastic_equivalent"),
 )
+
+
+def check_coordinate_alignment(first, second, spacing):
+    """Check absolute sample locations in their stored row/column order."""
+    for name, a, b, step in zip(("x", "y"), first, second, spacing):
+        precision = max(np.finfo(axis.dtype).eps if np.issubdtype(axis.dtype, np.floating)
+                        else np.finfo(np.float64).eps for axis in (a, b))
+        magnitude = max(np.abs(a).max(), np.abs(b).max())
+        tolerance = min(step * .01, max(step * 1e-4, 2 * precision * magnitude))
+        difference = np.abs(a.astype(np.float64) - b.astype(np.float64))
+        index = int(difference.argmax())
+        if difference[index] > tolerance:
+            raise ValueError(
+                f"两侧 {name} 坐标未对齐，第 {index + 1} 个采样点相差 "
+                f"{difference[index]:.8g} mm。请先统一坐标原点、方向和采样位置。"
+            )
+
+
+def read_aligned_gap(first_path, first_key, second_path, second_key, *,
+                     grid_1=None, grid_2=None, grid_spacing=None, require_alignment=False):
+    inputs = []
+    for path, key, grid_file in ((first_path, first_key, grid_1),
+                                 (second_path, second_key, grid_2)):
+        field, spacing, axes = read_surface_geometry(path, key)
+        if grid_file is None and axes is None:
+            sibling = Path(path).with_name("grid.mat")
+            grid_file = sibling if sibling.is_file() else None
+        if grid_file is not None:
+            side_spacing, side_axes = read_grid_geometry(grid_file, field.shape)
+            spacing = resolve_grid_spacing(spacing, side_spacing)
+            if axes is not None and side_axes is not None:
+                check_coordinate_alignment(axes, side_axes, spacing)
+            if axes is None:
+                axes = side_axes
+        inputs.append((field, spacing, axes, grid_file))
+
+    (first, first_spacing, first_axes, first_grid), (second, second_spacing, second_axes, second_grid) = inputs
+    if first.shape != second.shape:
+        raise ValueError(f"两侧形貌尺寸不一致：{first.shape} 和 {second.shape}。")
+    spacing = resolve_grid_spacing(grid_spacing, first_spacing, second_spacing)
+    if first_axes is not None and second_axes is not None:
+        check_coordinate_alignment(first_axes, second_axes, spacing)
+        shared_grid = (first_grid is not None and second_grid is not None
+                       and Path(first_grid).resolve() == Path(second_grid).resolve())
+        print("坐标核对通过：两侧按共同 grid.mat 的坐标定义逐点对齐。"
+              if shared_grid else "坐标核对通过：两侧的 x、y 坐标逐点一致。", flush=True)
+    else:
+        message = "两侧缺少完整的 x、y 坐标，无法确认坐标原点、方向和采样位置是否对齐。"
+        if require_alignment:
+            raise ValueError(message)
+        print(f"{message} 本次按相同数组索引配对。", flush=True)
+    gap = first.astype(float) - second.astype(float)
+    gap -= gap.min()
+    return gap, spacing
 
 
 def read_reference(folder, input_shape, target_shape):
@@ -228,6 +285,9 @@ def interactive_settings():
                                  MATLAB_REFERENCE_DIR,
                                  optional=True),
         "output": prompt_path("预测图片保存路径", RESULT_PATH),
+        "grid_1": GRID_1_PATH,
+        "grid_2": GRID_2_PATH,
+        "require_alignment": REQUIRE_COORDINATE_ALIGNMENT,
     }
 
 
@@ -252,9 +312,13 @@ def parse_settings(argv=None):
     parser.add_argument("--reference", type=Path, help="可选 MATLAB 工况结果目录。")
     parser.add_argument("--output", type=Path, help="输出 PNG 路径。")
     parser.add_argument("--coarse-to-fine", action=argparse.BooleanOptionalAction,
-                        help="Override automatic tiling when both input axes exceed the checkpoint grid.")
+                        help="Override automatic resampling when the input and checkpoint grids differ.")
     parser.add_argument("--grid-spacing", nargs=2, type=float, metavar=("DX", "DY"),
                         help="Input cell spacing in mm, given as dx dy.")
+    parser.add_argument("--grid-1", type=Path, help="材料 1 的网格 MAT 文件，默认查找同目录的 grid.mat。")
+    parser.add_argument("--grid-2", type=Path, help="材料 2 的网格 MAT 文件，默认查找同目录的 grid.mat。")
+    parser.add_argument("--require-coordinate-alignment", action="store_true",
+                        help="缺少完整坐标、无法确认两侧对齐时停止预测。")
     args = parser.parse_args(argv)
 
     raw_args = sys.argv[1:] if argv is None else argv
@@ -294,6 +358,9 @@ def parse_settings(argv=None):
             "output": Path(RESULT_PATH),
             "coarse_to_fine": COARSE_TO_FINE,
             "grid_spacing": GRID_SPACING,
+            "grid_1": GRID_1_PATH,
+            "grid_2": GRID_2_PATH,
+            "require_alignment": REQUIRE_COORDINATE_ALIGNMENT,
         }
 
     required = ("surface_1", "surface_2", "F", "E1", "E2", "n1", "n2", "Q1", "T1")
@@ -316,6 +383,9 @@ def parse_settings(argv=None):
         "reference": args.reference,
         "coarse_to_fine": args.coarse_to_fine,
         "grid_spacing": args.grid_spacing,
+        "grid_1": args.grid_1,
+        "grid_2": args.grid_2,
+        "require_alignment": args.require_coordinate_alignment,
         "output": args.output if args.output is not None else Path(RESULT_PATH),
     }
 
@@ -340,15 +410,14 @@ def main(argv=None):
         raise FileNotFoundError(f"找不到模型权重：{model_path.resolve()}")
     if settings["surface_1"] is None or settings["surface_2"] is None:
         raise SystemExit("请在文件顶部填写两侧形貌路径，或使用 --mode cli 输入路径。")
-    first = read_surface(settings["surface_1"], settings["surface_1_key"])
-    second = read_surface(settings["surface_2"], settings["surface_2_key"])
-    if first.ndim != 2 or first.shape != second.shape or first.size == 0:
-        raise ValueError("两侧形貌必须是同尺寸的非空二维数组。")
+    gap, measured_spacing = read_aligned_gap(
+        settings["surface_1"], settings["surface_1_key"], settings["surface_2"], settings["surface_2_key"],
+        grid_1=settings["grid_1"], grid_2=settings["grid_2"], grid_spacing=settings.get("grid_spacing"),
+        require_alignment=settings["require_alignment"],
+    )
     checkpoint_data = torch.load(model_path, map_location="cpu", weights_only=True)
-    gap = first.astype(float) - second.astype(float)
-    gap -= gap.min()
     coarse_to_fine = settings.get("coarse_to_fine")
-    spacing = prediction_spacing(checkpoint_data, gap.shape, settings.get("grid_spacing"),
+    spacing = prediction_spacing(checkpoint_data, gap.shape, measured_spacing,
                                  coarse_to_fine=coarse_to_fine)
     print(f"Grid {gap.shape[1]} × {gap.shape[0]} | dx={spacing[0]:.8g} mm "
           f"dy={spacing[1]:.8g} mm | domain "

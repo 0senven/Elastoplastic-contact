@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from train_terminal import ARCHIVE, load_terminal_model, read_cases
+from train_terminal import ARCHIVE, TerminalPredictor, read_cases
 from wavelet_operator import Db4Transform2D
 
 
@@ -110,11 +110,18 @@ def main():
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
     parser.add_argument("--baseline", type=Path, help="Optional checkpoint evaluated on the same cases.")
     parser.add_argument("--archive", type=Path, default=ARCHIVE)
+    parser.add_argument("--grid", nargs=2, type=int, metavar=("NY", "NX"),
+                        help="Native grid of the reference archive. Defaults to the checkpoint grid.")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--no-plots", action="store_true")
     args = parser.parse_args()
-    output_dir = args.output_dir or (CHECKPOINT.parent if args.checkpoint == CHECKPOINT and not args.baseline
-                                     else args.checkpoint.parent / f"{args.checkpoint.stem}_evaluation")
+    if args.grid:
+        default_dir = args.checkpoint.parent / f"{args.checkpoint.stem}_evaluation_{args.grid[0]}x{args.grid[1]}"
+    elif args.checkpoint == CHECKPOINT and not args.baseline:
+        default_dir = CHECKPOINT.parent
+    else:
+        default_dir = args.checkpoint.parent / f"{args.checkpoint.stem}_evaluation"
+    output_dir = args.output_dir or default_dir
     output_csv = output_dir / "test_metrics.csv"
     output_html = output_dir / "test_results.html"
     torch.set_num_threads(4)
@@ -122,22 +129,23 @@ def main():
     test_ids = saved.get("test_ids")
     if not test_ids:
         raise ValueError("模型权重未记录 test_ids，无法还原对应测试集。")
-    cases = read_cases(args.archive, saved["size"], dx=saved["spacing"][0],
-                       dy=saved["spacing"][1], case_ids=set(test_ids))
+    grid = tuple(args.grid) if args.grid else (saved["size"], saved["size"])
+    dx, dy = (None, None) if args.grid else saved["spacing"]
+    cases = read_cases(args.archive, grid, dx=dx, dy=dy, case_ids=set(test_ids))
     by_id = {case[0]: case for case in cases}
     missing = [case_id for case_id in test_ids if case_id not in by_id]
     if missing:
         raise ValueError(f"数据包缺少权重记录的验证工况：{missing}")
     test = [by_id[case_id] for case_id in test_ids]
 
-    model = load_terminal_model(saved, DEVICE)
+    model = TerminalPredictor(saved, DEVICE)
     baseline = None
     if args.baseline:
         reference = torch.load(args.baseline, map_location="cpu", weights_only=True)
         if (reference["size"] != saved["size"] or tuple(reference["spacing"]) != tuple(saved["spacing"])
                 or set(reference.get("test_ids", ())) != set(test_ids)):
             raise ValueError("对比权重必须记录相同的测试工况和物理网格。")
-        baseline = load_terminal_model(reference, DEVICE)
+        baseline = TerminalPredictor(reference, DEVICE)
     transform = Db4Transform2D().to(DEVICE)
 
     # Warm up the runtime separately so first-use overhead does not pollute a case time.
@@ -145,24 +153,25 @@ def main():
     with torch.inference_mode():
         warm_shape = first_fields[0].to(DEVICE)[None]
         warm_parameters = first_parameters.to(DEVICE)[None]
-        _ = model(warm_shape, warm_parameters)
+        _ = model.predict_tensor(warm_shape, warm_parameters, grid_spacing=test[0][3])
     synchronize(DEVICE)
 
     rows = []
     with torch.inference_mode():
-        for case_id, fields, parameters, _spacing in test:
+        for case_id, fields, parameters, spacing in test:
             shape = fields[0].to(DEVICE)[None]
             parameters = parameters.to(DEVICE)[None]
             synchronize(DEVICE)
             start = time.perf_counter()
-            predicted = model(shape, parameters)[0]
+            predicted = model.predict_tensor(shape, parameters, grid_spacing=spacing)[0]
             synchronize(DEVICE)
             elapsed = time.perf_counter() - start
 
             target_tensor = fields[1:].to(DEVICE)
             metrics = relative_l2_columns(predicted, target_tensor, transform)
             if baseline is not None:
-                baseline_metrics = relative_l2_columns(baseline(shape, parameters)[0], target_tensor, transform)
+                baseline_prediction = baseline.predict_tensor(shape, parameters, grid_spacing=spacing)[0]
+                baseline_metrics = relative_l2_columns(baseline_prediction, target_tensor, transform)
                 metrics.update({f"baseline_{key}": value for key, value in baseline_metrics.items()})
                 metrics.update({f"delta_{key}": metrics[key] - value for key, value in baseline_metrics.items()})
             prediction = predicted.cpu().numpy()
@@ -199,7 +208,7 @@ def main():
     values = np.asarray([[row[column] for column in columns[1:4]] for row in rows])
     times = np.asarray([row["prediction_seconds"] for row in rows])
     print(f"Checkpoint: {args.checkpoint}")
-    print(f"Green kernel: {model.green_kernel}")
+    print(f"Green kernel: {model.model.green_kernel}")
     print(f"Device: {DEVICE} | test cases: {len(rows)}")
     print("case | pressure L2 | elastic L2 | plastic L2 | prediction time (s)")
     for row in rows:
@@ -210,7 +219,7 @@ def main():
           f"elastic={values[:, 1].mean():.6%}, plastic={values[:, 2].mean():.6%}")
     print(f"Mean prediction time: {times.mean():.6f} s/case")
     if baseline is not None:
-        print(f"Baseline Green kernel: {baseline.green_kernel}")
+        print(f"Baseline Green kernel: {baseline.model.green_kernel}")
         baseline_means = [np.mean([row[f"baseline_{column}"] for row in rows]) for column in columns[1:4]]
         print("Baseline mean L2 (p, ue, up): " + ", ".join(f"{value:.6%}" for value in baseline_means))
     print(f"CSV saved to: {output_csv}")
